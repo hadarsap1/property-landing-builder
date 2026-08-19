@@ -2,8 +2,9 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import type { PropertyProject } from '@/types/project'
+import type { PropertyProject, StoredImage } from '@/types/project'
 import { projectToListingData } from '@/lib/listings/adapt'
+import { editHeaders, storeEditToken } from '@/lib/listings/edit-token'
 import Step1 from '@/components/builder/Step1'
 import Step2 from '@/components/builder/Step2'
 import Step3 from '@/components/builder/Step3'
@@ -186,7 +187,13 @@ export default function BuilderClient({
           body: JSON.stringify({ title: project.title, street: project.street, city: project.city }),
         })
         if (!res.ok) return
-        const data = (await res.json()) as { listing: { id: string; slug: string } }
+        const data = (await res.json()) as {
+          listing: { id: string; slug: string }
+          editToken?: string
+        }
+        // Anonymous listings come with a write credential — without it the
+        // autosave below is rejected.
+        if (data.editToken) storeEditToken(data.listing.id, data.editToken)
         setListingId(data.listing.id)
         setListingSlug(data.listing.slug)
         router.replace(`/builder?id=${data.listing.id}`, { scroll: false } as Parameters<typeof router.replace>[1])
@@ -199,7 +206,12 @@ export default function BuilderClient({
 
   useEffect(() => {
     if (!hydrated) return
-    localStorage.setItem('property-builder-draft', JSON.stringify(project))
+    try {
+      localStorage.setItem('property-builder-draft', JSON.stringify(project))
+    } catch {
+      // Quota exceeded (base64 fallback images are large) or storage blocked —
+      // the DB autosave above is the real persistence layer.
+    }
   }, [project, hydrated])
 
   // ── DB auto-save (debounced) ────────────────────────────────────────────
@@ -210,7 +222,7 @@ export default function BuilderClient({
       const data = projectToListingData(snapshot)
       const res = await fetch(`/api/listings/${id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: editHeaders(id),
         body: JSON.stringify(data),
       })
       if (!res.ok) throw new Error('save failed')
@@ -265,6 +277,12 @@ export default function BuilderClient({
     })
   }
 
+  // Functional image update — uploads resolve in any order, so they must apply
+  // against the newest state rather than a captured snapshot.
+  function onImagesChange(updater: (images: StoredImage[]) => StoredImage[]) {
+    setProject((prev) => ({ ...prev, images: updater(prev.images) }))
+  }
+
   function goToStep(target: number) {
     if (target < 1 || target > TOTAL_STEPS) return
     // Flush save immediately on step navigation
@@ -273,7 +291,9 @@ export default function BuilderClient({
       void saveToDb(project, listingId)
     }
     setStep(target)
-    localStorage.setItem('property-builder-step', String(target))
+    try {
+      localStorage.setItem('property-builder-step', String(target))
+    } catch { /* storage full or blocked — step restore is a convenience */ }
     track(`wizard_step_${target}`, target)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
@@ -436,7 +456,14 @@ export default function BuilderClient({
               {step === 1 && <Step1 project={project} onChange={onChange} />}
               {step === 2 && <Step2 project={project} onChange={onChange} />}
               {step === 3 && <Step3 project={project} onChange={onChange} agencyId={agencyId || personalUserId} />}
-              {step === 4 && <Step4 project={project} onChange={onChange} />}
+              {step === 4 && (
+                <Step4
+                  project={project}
+                  onChange={onChange}
+                  onImagesChange={onImagesChange}
+                  listingId={listingId}
+                />
+              )}
               {step === 5 && <Step5 project={project} onChange={onChange} />}
               {step === 6 && <Step6 project={project} onChange={onChange} />}
               {step === 7 && <Step7 project={project} onChange={onChange} />}

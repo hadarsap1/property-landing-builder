@@ -28,13 +28,37 @@ function galleryTypeToDb(
 
 const ALL_SECTIONS = ['hero', 'story', 'specs', 'gallery', 'map', 'contact'] as const
 
+/**
+ * The URL that should be published for an image, or null when it only exists in
+ * the browser. Images live in state as a Blob-storage URL once uploaded, but as a
+ * `blob:` object URL while uploading and as a `data:` base64 string when the
+ * upload failed — neither of those can be stored in Postgres or served to a
+ * visitor, so they are dropped instead of bloating the row with base64.
+ */
+export function publishableImageUrl(img: StoredImage): string | null {
+  for (const candidate of [img.enhancedDataUrl, img.dataUrl]) {
+    const url = candidate?.trim()
+    if (url && /^https?:\/\//i.test(url)) return url
+  }
+  return null
+}
+
+/** A listing as the client may see it — the anonymous edit token stays server-side. */
+export function publicListing(listing: Listing): Omit<Listing, 'edit_token'> {
+  const copy: Partial<Listing> = { ...listing }
+  delete copy.edit_token
+  return copy as Omit<Listing, 'edit_token'>
+}
+
 /** Convert a DB Listing row into the PropertyProject shape the wizard/preview expects. */
 export function listingToProject(listing: Listing): PropertyProject {
   const urls = listing.image_urls ?? []
+  const alts = listing.image_alts ?? []
   const images: StoredImage[] = urls.map((url, i) => ({
     id: String(i),
     dataUrl: url,
     name: `image-${i}`,
+    ...(alts[i]?.trim() ? { alt: alts[i] } : {}),
   }))
 
   const heroIdx = listing.hero_image_url
@@ -107,13 +131,24 @@ export function listingToProject(listing: Listing): PropertyProject {
   }
 }
 
-/** Convert a PropertyProject into the Listing DB update fields (excludes media — handled by Blob API). */
+/** Convert a PropertyProject into the Listing DB update fields. */
 export function projectToListingData(
   project: PropertyProject
 ): Record<string, string | number | boolean | string[] | null> {
   const { gallery_type, carousel_speed } = galleryTypeToDb(project.galleryType)
 
   const hidden_sections = ALL_SECTIONS.filter((s) => !project.sectionVisibility[s])
+
+  // Media: only uploaded images can be published, and the hero pick and alt texts
+  // must stay aligned with the filtered list.
+  const publishable = project.images
+    .map((img, idx) => ({ url: publishableImageUrl(img), alt: img.alt?.trim() ?? '', idx }))
+    .filter((entry): entry is { url: string; alt: string; idx: number } => entry.url !== null)
+
+  const image_urls = publishable.map((entry) => entry.url)
+  const image_alts = publishable.map((entry) => entry.alt)
+  const hero_image_url =
+    publishable.find((entry) => entry.idx === project.heroImageIndex)?.url ?? image_urls[0] ?? null
 
   const parking_covered =
     project.parkingType === 'covered'
@@ -150,6 +185,9 @@ export function projectToListingData(
     ai_tagline: project.aiTagline || null,
     ai_story: project.aiStory || null,
     ai_highlights: project.aiHighlights,
+    image_urls,
+    image_alts,
+    hero_image_url,
     video_url: project.videoUrl || null,
     gallery_type,
     carousel_speed,

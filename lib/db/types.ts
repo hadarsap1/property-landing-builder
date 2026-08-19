@@ -68,6 +68,8 @@ export interface Listing {
   agent_id: string | null
   slug: string
   status: 'active' | 'paused' | 'sold'
+  /** Write credential for ownerless (anonymous) listings — never sent to the client after creation */
+  edit_token: string | null
 
   listing_type: 'sale' | 'rent'
   furniture: 'none' | 'partial' | 'full' | null
@@ -101,6 +103,7 @@ export interface Listing {
 
   hero_image_url: string | null
   image_urls: string[] | null
+  image_alts: string[] | null
   video_url: string | null
   gallery_type: 'grid' | 'carousel-manual' | 'carousel-auto' | null
   carousel_speed: number | null

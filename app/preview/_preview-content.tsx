@@ -126,7 +126,7 @@ function Gallery({ images, galleryType, accent, altBase }: {
           // eslint-disable-next-line @next/next/no-img-element
           <img
             key={img.id}
-            src={img.dataUrl}
+            src={img.enhancedDataUrl ?? img.dataUrl}
             alt={altFor(idx)}
             className="w-full aspect-video object-cover rounded-xl"
           />
@@ -141,7 +141,7 @@ function Gallery({ images, galleryType, accent, altBase }: {
         // eslint-disable-next-line @next/next/no-img-element
         <img
           key={img.id}
-          src={img.dataUrl}
+          src={img.enhancedDataUrl ?? img.dataUrl}
           alt={altFor(idx)}
           className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-700 ${
             idx === current ? 'opacity-100' : 'opacity-0'
@@ -326,7 +326,7 @@ export default function PreviewContent({ project, editHref, listingId, agencyId,
             <>
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={heroImage.dataUrl}
+                src={heroImage.enhancedDataUrl ?? heroImage.dataUrl}
                 alt={heroImage.alt?.trim() || title}
                 className="absolute inset-0 w-full h-full object-cover"
               />

@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS listings (
   agent_id            uuid REFERENCES agents(id) ON DELETE SET NULL,
   slug                text NOT NULL,
   status              text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'sold')),
+  -- Write credential for listings with no owner (anonymous builder sessions)
+  edit_token          text,
 
   -- Step 1: Basic Info
   listing_type        text NOT NULL DEFAULT 'sale' CHECK (listing_type IN ('sale', 'rent')),
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS listings (
   -- Step 4: Media
   hero_image_url      text,
   image_urls          text[],
+  image_alts          text[],
   video_url           text,
   gallery_type        text CHECK (gallery_type IN ('grid', 'carousel-manual', 'carousel-auto')),
   carousel_speed      integer,

@@ -62,8 +62,8 @@ export interface PropertyProject {
 
 export interface StoredImage {
   id: string;
-  dataUrl: string; // resized base64
-  enhancedDataUrl?: string; // canvas-brightened version (browser only, not persisted)
+  dataUrl: string; // Blob-storage URL once uploaded; blob:/data: URL while uploading or after a failed upload
+  enhancedDataUrl?: string; // uploaded URL of the canvas-brightened version — published in place of dataUrl
   name: string;
   alt?: string; // תיאור לתמונה — accessibility alt text written by the broker
 }

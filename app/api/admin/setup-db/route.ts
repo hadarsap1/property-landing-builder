@@ -56,6 +56,7 @@ export async function GET(req: NextRequest) {
       agent_id            uuid REFERENCES agents(id) ON DELETE SET NULL,
       slug                text NOT NULL,
       status              text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'sold')),
+      edit_token          text,
       listing_type        text NOT NULL DEFAULT 'sale' CHECK (listing_type IN ('sale', 'rent')),
       furniture           text CHECK (furniture IN ('none', 'partial', 'full')),
       title               text,
@@ -85,6 +86,7 @@ export async function GET(req: NextRequest) {
       ai_highlights       text[],
       hero_image_url      text,
       image_urls          text[],
+      image_alts          text[],
       video_url           text,
       gallery_type        text CHECK (gallery_type IN ('grid', 'carousel-manual', 'carousel-auto')),
       carousel_speed      integer,
@@ -186,6 +188,11 @@ export async function GET(req: NextRequest) {
     `ALTER TABLE leads ADD COLUMN IF NOT EXISTS marketing_consent_at timestamp`,
     `ALTER TABLE leads ADD COLUMN IF NOT EXISTS consent_source text`,
     `ALTER TABLE leads ADD COLUMN IF NOT EXISTS privacy_policy_version text`,
+
+    // Per-image alt text + anonymous edit token — idempotent upgrade for
+    // databases created before they existed
+    `ALTER TABLE listings ADD COLUMN IF NOT EXISTS image_alts text[]`,
+    `ALTER TABLE listings ADD COLUMN IF NOT EXISTS edit_token text`,
 
     `CREATE TABLE IF NOT EXISTS lead_notes (
       id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -236,7 +236,7 @@ export default function Step1({ project, onChange }: StepProps) {
 
       {/* City (required) */}
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
+        <label htmlFor="city" className="block text-sm font-medium text-gray-700 mb-1">
           עיר <Required />
         </label>
         <Combobox
@@ -256,7 +256,7 @@ export default function Step1({ project, onChange }: StepProps) {
 
       {/* Street — enabled after city is set */}
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">רחוב</label>
+        <label htmlFor="street" className="block text-sm font-medium text-gray-700 mb-1">רחוב</label>
         <Combobox
           id="street"
           value={project.street}
