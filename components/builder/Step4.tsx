@@ -6,11 +6,17 @@ import type { PropertyProject, StoredImage } from '@/types/project'
 interface StepProps {
   project: PropertyProject
   onChange: (partial: Partial<PropertyProject>) => void
+  /** Functional update — safe for parallel uploads resolving out of order. */
+  onImagesChange: (updater: (images: StoredImage[]) => StoredImage[]) => void
+  /** Scopes anonymous uploads to the listing being built. */
+  listingId?: string | null
 }
+
+const MAX_IMAGES = 10
 
 // Resize and return a JPEG Blob ready for upload
 async function resizeToBlob(file: File): Promise<Blob> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const img = new Image()
     const url = URL.createObjectURL(file)
     img.onload = () => {
@@ -23,16 +29,17 @@ async function resizeToBlob(file: File): Promise<Blob> {
       const canvas = document.createElement('canvas')
       canvas.width = width; canvas.height = height
       canvas.getContext('2d')!.drawImage(img, 0, 0, width, height)
-      canvas.toBlob((b) => resolve(b!), 'image/jpeg', 0.82)
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('encode failed'))), 'image/jpeg', 0.82)
       URL.revokeObjectURL(url)
     }
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image load failed')) }
     img.src = url
   })
 }
 
 // Fallback: resize and return base64 DataURL
 async function resizeToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const img = new Image()
     const url = URL.createObjectURL(file)
     img.onload = () => {
@@ -48,23 +55,47 @@ async function resizeToDataUrl(file: File): Promise<string> {
       resolve(canvas.toDataURL('image/jpeg', 0.6))
       URL.revokeObjectURL(url)
     }
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image load failed')) }
     img.src = url
   })
 }
 
-async function uploadImage(file: File): Promise<string> {
+async function putBlob(blob: Blob, filename: string, listingId?: string | null): Promise<string> {
+  const fd = new FormData()
+  fd.append('file', new File([blob], filename, { type: 'image/jpeg' }))
+  const qs = listingId ? `?listingId=${encodeURIComponent(listingId)}` : ''
+  const res = await fetch(`/api/blob/upload${qs}`, { method: 'POST', body: fd })
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(body.error ?? 'העלאת התמונה נכשלה')
+  }
+  const { url } = (await res.json()) as { url: string }
+  return url
+}
+
+type UploadResult =
+  | { uploaded: true; url: string }
+  | { uploaded: false; url: string; error: string }
+
+/**
+ * Upload to Blob storage and fall back to an inline base64 copy so the wizard
+ * preview keeps working. Only the uploaded form can be published, so the caller
+ * flags the fallback for the user.
+ */
+async function uploadImage(file: File, listingId?: string | null): Promise<UploadResult> {
+  const jpegName = file.name.replace(/\.[^.]+$/, '') + '.jpg'
+  let error = 'העלאת התמונה נכשלה'
   try {
     const blob = await resizeToBlob(file)
-    const fd = new FormData()
-    fd.append('file', new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }))
-    const res = await fetch('/api/blob/upload', { method: 'POST', body: fd })
-    if (res.ok) {
-      const { url } = (await res.json()) as { url: string }
-      return url
-    }
-  } catch { /* fall through */ }
-  // Blob API unavailable — use base64
-  return resizeToDataUrl(file)
+    return { uploaded: true, url: await putBlob(blob, jpegName, listingId) }
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message) error = err.message
+  }
+  try {
+    return { uploaded: false, url: await resizeToDataUrl(file), error }
+  } catch {
+    return { uploaded: false, url: '', error }
+  }
 }
 
 const GALLERY_OPTIONS: { value: PropertyProject['galleryType']; label: string }[] = [
@@ -83,21 +114,43 @@ const PHOTO_TIPS = [
   { icon: '⭐', tip: 'בחר כתמונה ראשית את הנוף/חדר הכי מרשים — היא תמשוך קוראים' },
 ]
 
-export default function Step4({ project, onChange }: StepProps) {
+export default function Step4({ project, onChange, onImagesChange, listingId }: StepProps) {
   const [tipsOpen, setTipsOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [draggedIdx, setDraggedIdx] = useState<number | null>(null)
   const [uploadingIds, setUploadingIds] = useState<Set<string>>(new Set())
+  const [failedIds, setFailedIds] = useState<Set<string>>(new Set())
   const [enhancing, setEnhancing] = useState<Record<string, boolean>>({})
+  const [notice, setNotice] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  // Tracks the latest images array so parallel uploads don't clobber each other
-  const latestImagesRef = useRef<StoredImage[]>(project.images)
-  // Keep ref in sync with prop (parent may update between uploads)
-  latestImagesRef.current = project.images
+  // Original files kept so a failed upload can be retried without re-picking
+  const pendingFilesRef = useRef<Map<string, File>>(new Map())
 
-  function applyEnhancement(dataUrl: string): Promise<string> {
+  function markUploading(id: string, active: boolean) {
+    setUploadingIds((prev) => {
+      const s = new Set(prev)
+      if (active) s.add(id)
+      else s.delete(id)
+      return s
+    })
+  }
+
+  function markFailed(id: string, failed: boolean) {
+    setFailedIds((prev) => {
+      const s = new Set(prev)
+      if (failed) s.add(id)
+      else s.delete(id)
+      return s
+    })
+  }
+
+  /** Enhance in-canvas and return the result as a JPEG Blob. */
+  function renderEnhanced(src: string): Promise<Blob> {
     return new Promise((resolve, reject) => {
       const image = new Image()
+      // Blob-hosted images are cross-origin; without this the canvas is tainted
+      // and cannot be read back.
+      image.crossOrigin = 'anonymous'
       image.onload = () => {
         const canvas = document.createElement('canvas')
         canvas.width = image.width
@@ -106,42 +159,72 @@ export default function Step4({ project, onChange }: StepProps) {
         if (!ctx) { reject(new Error('canvas unavailable')); return }
         ctx.filter = 'brightness(1.12) contrast(1.08) saturate(1.22)'
         ctx.drawImage(image, 0, 0)
-        resolve(canvas.toDataURL('image/jpeg', 0.9))
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('encode failed'))),
+          'image/jpeg',
+          0.9
+        )
       }
       image.onerror = () => reject(new Error('image load failed'))
-      image.src = dataUrl
+      image.src = src
     })
   }
 
   async function enhanceImage(img: StoredImage) {
     setEnhancing((prev) => ({ ...prev, [img.id]: true }))
+    setNotice(null)
     try {
-      const enhancedDataUrl = await applyEnhancement(img.dataUrl)
-      const updated = latestImagesRef.current.map((i) =>
-        i.id === img.id ? { ...i, enhancedDataUrl } : i
+      const blob = await renderEnhanced(img.dataUrl)
+      // The enhanced copy has to be uploaded too, otherwise it exists only in
+      // this browser and the published page keeps showing the original.
+      const url = await putBlob(blob, `enhanced-${Date.now()}.jpg`, listingId)
+      onImagesChange((images) =>
+        images.map((i) => (i.id === img.id ? { ...i, enhancedDataUrl: url } : i))
       )
-      onChange({ images: updated })
     } catch {
-      // silently ignore
+      setNotice('שיפור התמונה נכשל — נסה שוב בעוד רגע')
     } finally {
       setEnhancing((prev) => ({ ...prev, [img.id]: false }))
     }
   }
 
   function revertEnhancement(imgId: string) {
-    const updated = latestImagesRef.current.map((i) =>
-      i.id === imgId ? { ...i, enhancedDataUrl: undefined } : i
+    onImagesChange((images) =>
+      images.map((i) => (i.id === imgId ? { ...i, enhancedDataUrl: undefined } : i))
     )
-    onChange({ images: updated })
+  }
+
+  async function runUpload(id: string, file: File) {
+    markUploading(id, true)
+    try {
+      const result = await uploadImage(file, listingId)
+      onImagesChange((images) =>
+        images.map((img) => (img.id === id && result.url ? { ...img, dataUrl: result.url } : img))
+      )
+      if (result.uploaded) {
+        pendingFilesRef.current.delete(id)
+        markFailed(id, false)
+      } else {
+        pendingFilesRef.current.set(id, file)
+        markFailed(id, true)
+      }
+    } finally {
+      markUploading(id, false)
+    }
   }
 
   async function processFiles(files: FileList | File[]) {
     const arr = Array.from(files).filter((f) =>
       ['image/jpeg', 'image/png', 'image/webp'].includes(f.type)
     )
-    const remaining = 10 - project.images.length
+    const remaining = MAX_IMAGES - project.images.length
     const toProcess = arr.slice(0, remaining)
     if (!toProcess.length) return
+    setNotice(
+      arr.length > toProcess.length
+        ? `ניתן להעלות עד ${MAX_IMAGES} תמונות — ${arr.length - toProcess.length} לא נוספו`
+        : null
+    )
 
     // Add placeholders with local preview URLs immediately
     const placeholders: StoredImage[] = toProcess.map((file) => ({
@@ -149,27 +232,19 @@ export default function Step4({ project, onChange }: StepProps) {
       dataUrl: URL.createObjectURL(file),
       name: file.name,
     }))
-    const withPlaceholders = [...project.images, ...placeholders]
-    latestImagesRef.current = withPlaceholders
-    onChange({ images: withPlaceholders })
-    setUploadingIds((prev) => new Set([...prev, ...placeholders.map((p) => p.id)]))
+    onImagesChange((images) => [...images, ...placeholders])
 
-    // Upload each in parallel, swap placeholder URL for Blob URL when done
+    // Upload each in parallel, swap placeholder URL for the Blob URL when done
     await Promise.all(
-      toProcess.map(async (file, i) => {
-        const id = placeholders[i].id
-        try {
-          const dataUrl = await uploadImage(file)
-          const updated = latestImagesRef.current.map((img) =>
-            img.id === id ? { ...img, dataUrl } : img
-          )
-          latestImagesRef.current = updated
-          onChange({ images: updated })
-        } finally {
-          setUploadingIds((prev) => { const s = new Set(prev); s.delete(id); return s })
-        }
-      })
+      toProcess.map((file, i) => runUpload(placeholders[i].id, file))
     )
+  }
+
+  function retryUpload(id: string) {
+    const file = pendingFilesRef.current.get(id)
+    if (!file) return
+    setNotice(null)
+    void runUpload(id, file)
   }
 
   function moveImage(fromIdx: number, toIdx: number) {
@@ -190,6 +265,8 @@ export default function Step4({ project, onChange }: StepProps) {
     const removedIdx = project.images.findIndex((img) => img.id === id)
     if (removedIdx === heroIdx) heroIdx = 0
     else if (removedIdx < heroIdx) heroIdx = heroIdx - 1
+    pendingFilesRef.current.delete(id)
+    markFailed(id, false)
     onChange({ images: updated, heroImageIndex: Math.max(0, heroIdx) })
   }
 
@@ -210,6 +287,8 @@ export default function Step4({ project, onChange }: StepProps) {
     onChange({ images: updated, heroImageIndex: heroIdx })
     setDraggedIdx(null)
   }
+
+  const failedCount = project.images.filter((img) => failedIds.has(img.id)).length
 
   return (
     <div className="space-y-6">
@@ -238,10 +317,10 @@ export default function Step4({ project, onChange }: StepProps) {
       </div>
 
       {/* Drop zone */}
-      {project.images.length >= 10 ? (
+      {project.images.length >= MAX_IMAGES ? (
         <div className="border-2 border-dashed border-gray-200 rounded-xl p-8 text-center bg-gray-50 opacity-50 cursor-not-allowed select-none">
           <div className="text-4xl mb-2">🖼️</div>
-          <p className="text-gray-500 font-medium">הגעת למקסימום — 10/10 תמונות</p>
+          <p className="text-gray-500 font-medium">הגעת למקסימום — {MAX_IMAGES}/{MAX_IMAGES} תמונות</p>
           <p className="text-sm text-gray-400 mt-1">הסר תמונה כדי להוסיף חדשה</p>
         </div>
       ) : (
@@ -257,8 +336,8 @@ export default function Step4({ project, onChange }: StepProps) {
           <div className="text-4xl mb-2">🖼️</div>
           <p className="text-gray-600 font-medium">גרור תמונות לכאן או לחץ לבחירה</p>
           <p className="text-sm text-gray-400 mt-1">
-            JPG, PNG, WebP | עד 10 תמונות
-            {project.images.length > 0 && ` (${project.images.length}/10 נבחרו)`}
+            JPG, PNG, WebP | עד {MAX_IMAGES} תמונות
+            {project.images.length > 0 && ` (${project.images.length}/${MAX_IMAGES} נבחרו)`}
           </p>
           <input
             ref={fileInputRef}
@@ -271,11 +350,30 @@ export default function Step4({ project, onChange }: StepProps) {
         </div>
       )}
 
+      {notice && (
+        <p role="status" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
+          {notice}
+        </p>
+      )}
+
+      {/* Upload failures — these images cannot be published until they upload */}
+      {failedCount > 0 && (
+        <div role="alert" className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-3 space-y-1">
+          <p className="font-semibold">
+            {failedCount === 1 ? 'תמונה אחת לא הועלתה' : `${failedCount} תמונות לא הועלו`}
+          </p>
+          <p>
+            הן מוצגות כאן בתצוגה מקדימה בלבד ולא יופיעו בדף שיפורסם. לחץ על ↻ על כל תמונה מסומנת כדי לנסות שוב.
+          </p>
+        </div>
+      )}
+
       {/* Image grid */}
       {project.images.length > 0 && (
         <div className="grid grid-cols-3 gap-3">
           {project.images.map((img, idx) => {
             const isUploading = uploadingIds.has(img.id)
+            const hasFailed = failedIds.has(img.id)
             return (
               <div
                 key={img.id}
@@ -284,7 +382,11 @@ export default function Step4({ project, onChange }: StepProps) {
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={() => handleItemDrop(idx)}
                 className={`relative group rounded-lg overflow-hidden border-2 cursor-grab active:cursor-grabbing ${
-                  project.heroImageIndex === idx ? 'border-yellow-400' : 'border-transparent'
+                  hasFailed
+                    ? 'border-red-400'
+                    : project.heroImageIndex === idx
+                    ? 'border-yellow-400'
+                    : 'border-transparent'
                 }`}
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -304,6 +406,19 @@ export default function Step4({ project, onChange }: StepProps) {
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
                     </svg>
                   </div>
+                )}
+
+                {/* Failed upload — retry */}
+                {hasFailed && !isUploading && (
+                  <button
+                    type="button"
+                    onClick={() => retryUpload(img.id)}
+                    title="התמונה לא הועלתה — נסה שוב"
+                    aria-label={`נסה להעלות שוב את תמונה ${idx + 1}`}
+                    className="absolute top-1 left-1 z-10 flex items-center gap-1 bg-red-600 text-white text-[10px] font-semibold px-1.5 py-0.5 rounded-full leading-none"
+                  >
+                    ↻ לא הועלתה
+                  </button>
                 )}
 
                 {/* Hero star — always visible when not uploading */}
@@ -327,11 +442,11 @@ export default function Step4({ project, onChange }: StepProps) {
                         <button
                           type="button"
                           onClick={() => void enhanceImage(img)}
-                          disabled={enhancing[img.id]}
-                          title="שפר את התמונה"
+                          disabled={enhancing[img.id] || hasFailed}
+                          title={hasFailed ? 'יש להעלות את התמונה תחילה' : 'שפר את התמונה'}
                           className="bg-purple-500 text-xs text-white px-2 py-1 rounded disabled:opacity-60"
                         >
-                          {enhancing[img.id] ? '...' : '✨ שופר'}
+                          {enhancing[img.id] ? '...' : '✨ שפר'}
                         </button>
                       ) : (
                         <button
@@ -394,13 +509,12 @@ export default function Step4({ project, onChange }: StepProps) {
                   <input
                     type="text"
                     value={img.alt ?? ''}
-                    onChange={(e) =>
-                      onChange({
-                        images: project.images.map((i) =>
-                          i.id === img.id ? { ...i, alt: e.target.value } : i
-                        ),
-                      })
-                    }
+                    onChange={(e) => {
+                      const alt = e.target.value
+                      onImagesChange((images) =>
+                        images.map((i) => (i.id === img.id ? { ...i, alt } : i))
+                      )
+                    }}
                     onDragStart={(e) => { e.preventDefault(); e.stopPropagation() }}
                     placeholder="תיאור התמונה (נגישות)"
                     aria-label={`תיאור לתמונה ${idx + 1} עבור קוראי מסך`}

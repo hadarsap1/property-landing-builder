@@ -1,13 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { put } from '@vercel/blob'
 import { getValidSellerToken } from '@/lib/db/queries/seller-tokens'
-
-const MIME_EXT: Record<string, string> = {
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-}
+import { imageExtension, putImage, validateImageUpload } from '@/lib/blob/images'
 
 async function isTokenUploadRateLimited(tokenId: string): Promise<boolean> {
   if (!process.env.KV_URL) return false
@@ -39,29 +32,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   if (!process.env.BLOB_READ_WRITE_TOKEN) {
-    return NextResponse.json({ error: 'Blob storage not configured' }, { status: 503 })
+    return NextResponse.json({ error: 'אחסון התמונות אינו מוגדר' }, { status: 503 })
   }
 
   const formData = await req.formData()
-  const file = formData.get('file') as File | null
-  if (!file) {
-    return NextResponse.json({ error: 'No file provided' }, { status: 400 })
+  const validated = validateImageUpload(formData.get('file') as File | null)
+  if (!validated.ok) {
+    return NextResponse.json({ error: validated.error }, { status: validated.status })
   }
+  const { file } = validated
 
-  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
-  if (!allowed.includes(file.type)) {
-    return NextResponse.json({ error: 'Only JPEG, PNG, WebP and GIF are allowed' }, { status: 415 })
+  const pathname = `seller-uploads/${sellerToken.listing_id}/${Date.now()}.${imageExtension(file.type)}`
+
+  try {
+    return NextResponse.json({ url: await putImage(pathname, file) }, { status: 201 })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unknown error'
+    console.error('[blob/upload-public] Upload failed:', { message })
+    return NextResponse.json({ error: 'העלאת התמונה נכשלה' }, { status: 502 })
   }
-
-  const MAX_BYTES = 5 * 1024 * 1024 // 5 MB
-  if (file.size > MAX_BYTES) {
-    return NextResponse.json({ error: 'File too large (max 5 MB)' }, { status: 413 })
-  }
-
-  const ext = MIME_EXT[file.type] ?? 'jpg'
-  const pathname = `seller-uploads/${sellerToken.listing_id}/${Date.now()}.${ext}`
-
-  const blob = await put(pathname, file, { access: 'public', contentType: file.type })
-
-  return NextResponse.json({ url: blob.url }, { status: 201 })
 }

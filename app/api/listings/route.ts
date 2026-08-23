@@ -1,5 +1,7 @@
+import { randomBytes } from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/auth'
+import { publicListing } from '@/lib/listings/adapt'
 import {
   getListingsByAgency,
   getListingsByUser,
@@ -77,14 +79,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     } catch { /* KV down — allow through */ }
   }
 
+  // An ownerless listing has no session to authorize edits against, and its id is
+  // public (it is the /p/<id> URL). The edit token is the write credential — the
+  // builder keeps it in localStorage and sends it back on every save.
+  const editToken = randomBytes(24).toString('hex')
   const slug = `listing-${Date.now()}`
   const listing = await createListing({
     agency_id: null,
     user_id: null,
     slug,
+    edit_token: editToken,
     title: body.title ?? null,
     street: body.street ?? null,
     city: body.city ?? null,
   })
-  return NextResponse.json({ listing }, { status: 201 })
+  return NextResponse.json({ listing: publicListing(listing), editToken }, { status: 201 })
 }
