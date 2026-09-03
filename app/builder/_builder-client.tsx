@@ -99,6 +99,9 @@ const DEFAULT_PROJECT: PropertyProject = {
 
 type SaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
 
+/** Attempts to create this session's listing before giving up and telling the user. */
+const MAX_CREATE_ATTEMPTS = 4
+
 function track(event: string, step?: number) {
   const sessionId = sessionStorage.getItem('sessionId') ?? ''
   void fetch('/api/track', {
@@ -125,9 +128,14 @@ export default function BuilderClient({
   const [listingId, setListingId] = useState<string | null>(initialListingId)
   const [listingSlug, setListingSlug] = useState<string | null>(initialListingSlug)
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle')
+  const [saveError, setSaveError] = useState<string | null>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const activePillRef = useRef<HTMLButtonElement>(null)
+  // Latest values for callbacks that must not close over a stale render
+  const listingIdRef = useRef<string | null>(initialListingId)
+  const creatingRef = useRef<Promise<string | null> | null>(null)
+  const createAttemptsRef = useRef(0)
 
   // ── Init ────────────────────────────────────────────────────────────────
 
@@ -175,32 +183,56 @@ export default function BuilderClient({
 
   // ── Create listing in DB on first use (if no ID yet) ────────────────────
 
-  useEffect(() => {
-    if (!hydrated || listingId) return
-    // Create a stub listing for authenticated users (agency or personal)
-    // Anonymous users still get a DB record so the preview URL works
-    void (async () => {
-      try {
-        const res = await fetch('/api/listings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: project.title, street: project.street, city: project.city }),
-        })
-        if (!res.ok) return
-        const data = (await res.json()) as {
-          listing: { id: string; slug: string }
-          editToken?: string
-        }
-        // Anonymous listings come with a write credential — without it the
-        // autosave below is rejected.
-        if (data.editToken) storeEditToken(data.listing.id, data.editToken)
-        setListingId(data.listing.id)
-        setListingSlug(data.listing.slug)
-        router.replace(`/builder?id=${data.listing.id}`, { scroll: false } as Parameters<typeof router.replace>[1])
-      } catch { /* non-critical — just won't persist to DB */ }
-    })()
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydrated])
+  /**
+   * Make sure this wizard session has a DB record, creating one on first use.
+   * Everything the wizard saves — images included — hangs off it, so a failure
+   * here is not "non-critical": it is the whole save silently doing nothing.
+   * Hence the retries on later edits, and the error surfaced to the user.
+   */
+  const ensureListing = useCallback((snapshot: PropertyProject): Promise<string | null> => {
+    if (listingIdRef.current) return Promise.resolve(listingIdRef.current)
+    // A save that lands mid-creation waits for that attempt instead of reporting
+    // a failure, and a database that keeps refusing is not hammered.
+    if (creatingRef.current) return creatingRef.current
+    if (createAttemptsRef.current >= MAX_CREATE_ATTEMPTS) return Promise.resolve(null)
+    createAttemptsRef.current += 1
+    const attempt = (async (): Promise<string | null> => {
+      const res = await fetch('/api/listings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: snapshot.title, street: snapshot.street, city: snapshot.city }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        // The daily cap will not lift by retrying — stop and say so.
+        if (res.status === 429) createAttemptsRef.current = MAX_CREATE_ATTEMPTS
+        setSaveError(body.error ?? 'הנכס לא נשמר בענן — נסה שוב בעוד רגע')
+        return null
+      }
+      const data = (await res.json()) as {
+        listing: { id: string; slug: string }
+        editToken?: string
+      }
+      // Anonymous listings come with a write credential — without it the
+      // autosave below is rejected.
+      if (data.editToken) storeEditToken(data.listing.id, data.editToken)
+      listingIdRef.current = data.listing.id
+      setListingId(data.listing.id)
+      setListingSlug(data.listing.slug)
+      setSaveError(null)
+      router.replace(`/builder?id=${data.listing.id}`, { scroll: false } as Parameters<typeof router.replace>[1])
+      return data.listing.id
+    })().catch(() => {
+      setSaveError('אין חיבור לשרת — השינויים יישמרו כשהחיבור יחזור')
+      return null
+    })
+    creatingRef.current = attempt.finally(() => { creatingRef.current = null })
+    return creatingRef.current
+  }, [router])
+
+  // The debounced save below owns creation: it calls ensureListing whenever the
+  // session still has no listing, so a first attempt that fails is retried on
+  // the next edit instead of leaving the wizard with nowhere to save.
 
   // ── localStorage write-through (offline resilience) ────────────────────
 
@@ -216,8 +248,15 @@ export default function BuilderClient({
 
   // ── DB auto-save (debounced) ────────────────────────────────────────────
 
-  const saveToDb = useCallback(async (snapshot: PropertyProject, id: string) => {
+  const saveToDb = useCallback(async (snapshot: PropertyProject) => {
     setSaveStatus('saving')
+    // A wizard session whose listing was never created has nowhere to save to,
+    // so try again here instead of dropping every later edit on the floor.
+    const id = listingIdRef.current ?? (await ensureListing(snapshot))
+    if (!id) {
+      setSaveStatus('error')
+      return
+    }
     try {
       const data = projectToListingData(snapshot)
       const res = await fetch(`/api/listings/${id}`, {
@@ -225,28 +264,37 @@ export default function BuilderClient({
         headers: editHeaders(id),
         body: JSON.stringify(data),
       })
-      if (!res.ok) throw new Error('save failed')
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(body.error ?? 'save failed')
+      }
       // Update slug if the server returned a new one
       const body = (await res.json()) as { listing?: { slug?: string } }
       if (body.listing?.slug) setListingSlug(body.listing.slug)
+      setSaveError(null)
       setSaveStatus('saved')
       setTimeout(() => setSaveStatus('idle'), 2000)
-    } catch {
+    } catch (err: unknown) {
+      setSaveError(
+        err instanceof Error && err.message !== 'save failed'
+          ? err.message
+          : 'השינויים לא נשמרו בענן — הם עדיין בדפדפן, נסה שוב בעוד רגע'
+      )
       setSaveStatus('error')
     }
-  }, [])
+  }, [ensureListing])
 
   useEffect(() => {
-    if (!hydrated || !listingId) return
+    if (!hydrated) return
     setSaveStatus('pending')
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     saveTimerRef.current = setTimeout(() => {
-      void saveToDb(project, listingId)
+      void saveToDb(project)
     }, 1500)
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     }
-  }, [project, listingId, hydrated, saveToDb])
+  }, [project, hydrated, saveToDb])
 
   // ── iframe sync (live preview) ─────────────────────────────────────────
 
@@ -286,9 +334,9 @@ export default function BuilderClient({
   function goToStep(target: number) {
     if (target < 1 || target > TOTAL_STEPS) return
     // Flush save immediately on step navigation
-    if (listingId && saveTimerRef.current) {
+    if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current)
-      void saveToDb(project, listingId)
+      void saveToDb(project)
     }
     setStep(target)
     try {
@@ -406,7 +454,7 @@ export default function BuilderClient({
                   <><span className="w-1.5 h-1.5 rounded-full bg-green-400 inline-block" />נשמר</>
                 )}
                 {saveStatus === 'error' && (
-                  <span className="text-red-500 font-medium">⚠ שגיאה בשמירה</span>
+                  <span className="text-red-600 font-medium">⚠ שגיאה בשמירה</span>
                 )}
                 {(saveStatus === 'idle' || saveStatus === 'pending') && (
                   <span>{Math.round(progress)}%</span>
@@ -419,6 +467,11 @@ export default function BuilderClient({
                 style={{ width: `${progress}%` }}
               />
             </div>
+            {saveStatus === 'error' && saveError && (
+              <p role="alert" className="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {saveError}
+              </p>
+            )}
             <div
               className="flex gap-1 mt-2 overflow-x-auto pb-0.5"
               style={{ scrollbarWidth: 'none' }}
