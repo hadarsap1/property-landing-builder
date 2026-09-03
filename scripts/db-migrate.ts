@@ -109,6 +109,15 @@ function connectionString(): string | undefined {
 async function migrate(): Promise<void> {
   const conn = connectionString()
   if (!conn) {
+    // On Vercel the database is always configured, so a missing URL means the
+    // build would ship code needing columns the database does not have — which
+    // is exactly how anonymous saving broke. Fail here instead of at runtime.
+    if (process.env.VERCEL) {
+      throw new Error(
+        'No POSTGRES_URL/POSTGRES_URL_NON_POOLING in the build environment. ' +
+          'Add it to the project (all environments) so migrations run before deploy.'
+      )
+    }
     console.warn('[db-migrate] No POSTGRES_URL configured — skipping migrations.')
     return
   }

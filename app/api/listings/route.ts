@@ -10,6 +10,8 @@ import {
   generateUniqueSlugForUser,
 } from '@/lib/db/queries/listings'
 
+const ANON_LISTINGS_PER_DAY = 5
+
 export async function GET(): Promise<NextResponse> {
   const session = await auth()
 
@@ -64,19 +66,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ listing }, { status: 201 })
   }
 
-  // Anonymous users: rate-limit by IP (5 listings/IP/day) to prevent DB spam
-  if (process.env.KV_URL) {
-    try {
-      const { kv } = await import('@vercel/kv')
-      const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'
-      const today = new Date().toISOString().slice(0, 10)
-      const key = `rl:anon_listings:${ip}:${today}`
-      const count = await kv.incr(key)
-      if (count === 1) await kv.expire(key, 86_400)
-      if (count > 5) {
-        return NextResponse.json({ error: 'יותר מדי נכסים — נסה מחר' }, { status: 429 })
-      }
-    } catch { /* KV down — allow through */ }
+  // Anonymous users: rate-limit by IP (5 listings/IP/day) to prevent DB spam.
+  // Only listings that were actually created count — a failed attempt must not
+  // spend the quota, or a passing error locks the visitor out for the day.
+  const anonRateLimit = await readAnonRateLimit(req)
+  if (anonRateLimit.exceeded) {
+    return NextResponse.json(
+      { error: 'יותר מדי נכסים נוצרו מכתובת זו היום — נסה שוב מחר או הירשם בחינם' },
+      { status: 429 }
+    )
   }
 
   // An ownerless listing has no session to authorize edits against, and its id is
@@ -84,14 +82,55 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // builder keeps it in localStorage and sends it back on every save.
   const editToken = randomBytes(24).toString('hex')
   const slug = `listing-${Date.now()}`
-  const listing = await createListing({
-    agency_id: null,
-    user_id: null,
-    slug,
-    edit_token: editToken,
-    title: body.title ?? null,
-    street: body.street ?? null,
-    city: body.city ?? null,
-  })
-  return NextResponse.json({ listing: publicListing(listing), editToken }, { status: 201 })
+  try {
+    const listing = await createListing({
+      agency_id: null,
+      user_id: null,
+      slug,
+      edit_token: editToken,
+      title: body.title ?? null,
+      street: body.street ?? null,
+      city: body.city ?? null,
+    })
+    await anonRateLimit.count()
+    // A listing whose edit_token column is missing keeps working without one
+    // (see canWrite in [id]/route.ts) — don't hand the builder a dead credential.
+    const token = listing.edit_token === editToken ? editToken : undefined
+    return NextResponse.json({ listing: publicListing(listing), editToken: token }, { status: 201 })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unknown error'
+    console.error('[listings] Anonymous create failed:', { message })
+    return NextResponse.json({ error: 'לא הצלחנו לפתוח נכס חדש — נסה שוב' }, { status: 500 })
+  }
+}
+
+/**
+ * Daily per-IP cap for anonymous listings. Returns whether the caller is over
+ * it, plus the counter to run once a listing really was created.
+ */
+async function readAnonRateLimit(
+  req: NextRequest
+): Promise<{ exceeded: boolean; count: () => Promise<void> }> {
+  const noop = { exceeded: false, count: async () => {} }
+  if (!process.env.KV_URL) return noop
+
+  try {
+    const { kv } = await import('@vercel/kv')
+    const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'
+    const today = new Date().toISOString().slice(0, 10)
+    const key = `rl:anon_listings:${ip}:${today}`
+    const used = (await kv.get<number>(key)) ?? 0
+    if (used >= ANON_LISTINGS_PER_DAY) return { exceeded: true, count: async () => {} }
+    return {
+      exceeded: false,
+      count: async () => {
+        try {
+          const count = await kv.incr(key)
+          if (count === 1) await kv.expire(key, 86_400)
+        } catch { /* KV down — the cap is best-effort */ }
+      },
+    }
+  } catch {
+    return noop // KV down — allow through
+  }
 }
